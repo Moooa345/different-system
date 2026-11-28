@@ -73,15 +73,23 @@ export function ShiftManagementPage() {
   }
   function staffErrorMessage(message: string) {
     const normalized = message.toLowerCase();
+    console.error('Staff account operation failed:', message);
+    if (normalized.includes('auth user email not found')) return t('staffAuthUserNotFound');
+    if (normalized.includes('invalid staff role')) return t('staffInvalidRole');
     if (normalized.includes('last active owner')) return t('staffLastOwnerBlocked');
     if (normalized.includes('own') && (normalized.includes('owner') || normalized.includes('staff account'))) return t('staffSelfChangeBlocked');
     if (normalized.includes('sales or shift history')) return t('staffDeleteHasHistory');
-    return t('shiftLoadError');
+    return t('staffOperationFailed').replace('{message}', message);
   }
   async function assignCashier(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const normalizedEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      toast.error(t('staffEmailInvalid'));
+      return;
+    }
     setBusy(true);
-    const { error } = await supabase.rpc('assign_staff_role', { p_email: email.trim(), p_role: 'cashier', p_display_name: staffName.trim() || null });
+    const { error } = await supabase.rpc('assign_staff_role', { p_email: normalizedEmail, p_role: 'cashier', p_display_name: staffName.trim() || null });
     setBusy(false);
     if (error) { toast.error(staffErrorMessage(error.message)); return; }
     setEmail(''); setStaffName(''); toast.success(t('staffAssigned')); await load();
