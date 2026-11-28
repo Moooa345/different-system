@@ -3,6 +3,7 @@ import { LoaderCircle, Trash2, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '../../lib/supabase';
 import { useTranslation } from '../../i18n/useTranslation';
+import type { TranslationKey } from '../../i18n/translations';
 import { formatDurationMinutes } from '../../utils/formatDurationMinutes';
 import { useAuthStore } from '../../store/authStore';
 
@@ -14,6 +15,7 @@ type Accountability = { cashier_id: string; cashier_name: string; total_late_min
 export function ShiftManagementPage() {
   const { t, lang, dir, formatCurrency } = useTranslation();
   const currentUserId = useAuthStore((state) => state.user?.id ?? null);
+  const accessToken = useAuthStore((state) => state.session?.access_token ?? null);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [templateDraft, setTemplateDraft] = useState<Template | null>(null);
   const [shifts, setShifts] = useState<Shift[]>([]);
@@ -21,6 +23,7 @@ export function ShiftManagementPage() {
   const [staff, setStaff] = useState<StaffAccount[]>([]);
   const [email, setEmail] = useState('');
   const [staffName, setStaffName] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
   const load = useCallback(async () => {
@@ -88,11 +91,43 @@ export function ShiftManagementPage() {
       toast.error(t('staffEmailInvalid'));
       return;
     }
+    if (staffPassword.length < 6) {
+      toast.error(t('staffPasswordTooShort'));
+      return;
+    }
+    if (!accessToken) {
+      toast.error(t('staffSessionExpired'));
+      return;
+    }
     setBusy(true);
-    const { error } = await supabase.rpc('assign_staff_role', { p_email: normalizedEmail, p_role: 'cashier', p_display_name: staffName.trim() || null });
-    setBusy(false);
-    if (error) { toast.error(staffErrorMessage(error.message)); return; }
-    setEmail(''); setStaffName(''); toast.success(t('staffAssigned')); await load();
+    try {
+      const response = await fetch('/api/create-cashier', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ name: staffName.trim(), email: normalizedEmail, password: staffPassword }),
+      });
+      const result = await response.json() as { error?: string };
+      if (!response.ok) {
+        const messageKey: Record<string, TranslationKey> = {
+          name_required: 'staffNameRequired', invalid_email: 'staffEmailInvalid', weak_password: 'staffPasswordTooShort',
+          email_exists: 'staffEmailExists', unauthorized: 'staffSessionExpired', owner_required: 'ownerOnly',
+          server_not_configured: 'staffServerNotConfigured', owner_verification_failed: 'staffCreationFailed',
+          cashier_creation_failed: 'staffCreationFailed', staff_account_creation_failed: 'staffCreationFailed',
+        };
+        toast.error(t(messageKey[result.error ?? ''] ?? 'staffCreationFailed'));
+        return;
+      }
+      setEmail('');
+      setStaffName('');
+      setStaffPassword('');
+      toast.success(t('staffAssigned'));
+      await load();
+    } catch (error) {
+      console.error('Cashier creation request failed:', error);
+      toast.error(t('staffCreationFailed'));
+    } finally {
+      setBusy(false);
+    }
   }
   async function updateStaff(account: StaffAccount, patch: Partial<Pick<StaffAccount, 'role' | 'is_active'>>) {
     const activeOwnerCount = staff.filter((entry) => entry.role === 'owner' && entry.is_active).length;
@@ -173,7 +208,7 @@ export function ShiftManagementPage() {
       </div> : <div key={template.id} className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-stone-200 p-4"><div><p className="font-bold text-stone-900">{lang === 'ar' ? template.name_ar : template.name_en} <span className="text-xs font-medium text-stone-500">· {template.start_time.slice(0, 5)}–{template.end_time.slice(0, 5)}</span></p><p className="mt-1 text-xs text-stone-500">{template.name_ar} / {template.name_en} · {t('shiftGrace')}: {new Intl.NumberFormat(lang).format(template.grace_minutes)} · {template.is_active ? t('active') : t('inactive')}</p></div><button type="button" onClick={() => setTemplateDraft({ ...template })} className="h-10 rounded-md border border-stone-300 px-4 text-sm font-semibold text-stone-700 hover:bg-stone-50">{t('shiftTemplateEdit')}</button></div>)}</div>
       <form onSubmit={(event) => void addTemplate(event)} className="mt-4 grid gap-3 rounded-md bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-6"><input required name="name_ar" placeholder={t('shiftTemplate')} className="h-10 rounded-md border border-stone-300 bg-white px-3 text-sm" /><input required name="name_en" placeholder={t('shiftTemplate')} className="h-10 rounded-md border border-stone-300 bg-white px-3 text-sm" /><input required name="start_time" type="time" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><input required name="end_time" type="time" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><input name="grace_minutes" type="number" min="0" defaultValue="5" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><button disabled={busy} className="flex h-10 items-center justify-center gap-2 rounded-md bg-stone-900 px-3 text-sm font-bold text-white">{busy && <LoaderCircle className="size-4 animate-spin" />}{t('shiftAddTemplate')}</button></form>
     </section>
-    <form onSubmit={(event) => void assignCashier(event)} className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2><p className="mt-1 text-sm text-stone-500">{t('staffRoleCashier')} · {t('staffEmail')}</p><div className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_auto]"><input required type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder={t('staffEmail')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><input value={staffName} onChange={(event) => setStaffName(event.target.value)} placeholder={t('staffName')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><button disabled={busy} className="flex h-11 items-center justify-center gap-2 rounded-md bg-stone-900 px-4 text-sm font-bold text-white"><UserPlus className="size-4" />{t('assignCashier')}</button></div></form>
+    <form onSubmit={(event) => void assignCashier(event)} className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2><p className="mt-1 text-sm text-stone-500">{t('staffRoleCashier')} · {t('staffEmail')}</p><div className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto]"><input required value={staffName} onChange={(event) => setStaffName(event.target.value)} placeholder={t('staffName')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><input required type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder={t('staffEmail')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><input required type="password" autoComplete="new-password" minLength={6} value={staffPassword} onChange={(event) => setStaffPassword(event.target.value)} placeholder={t('staffPassword')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><button type="submit" disabled={busy} className="flex h-11 items-center justify-center gap-2 rounded-md bg-stone-900 px-4 text-sm font-bold text-white disabled:opacity-60">{busy ? <LoaderCircle className="size-4 animate-spin" /> : <UserPlus className="size-4" />}{t('assignCashier')}</button></div></form>
     <section className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2>{cashierAccounts.length === 0 ? <p className="mt-3 text-sm text-stone-500">{t('staffNoCashiers')}</p> : <div className="mt-3 divide-y divide-stone-100">{cashierAccounts.map((account) => {
       const activeOwnerCount = staff.filter((entry) => entry.role === 'owner' && entry.is_active).length;
       const isCurrentOwner = account.user_id === currentUserId && account.role === 'owner';
