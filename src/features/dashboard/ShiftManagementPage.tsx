@@ -24,17 +24,29 @@ export function ShiftManagementPage() {
   const [busy, setBusy] = useState(false);
   const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
   const load = useCallback(async () => {
-    const [{ data: templateRows, error: templateError }, { data: shiftRows, error: shiftError }, { data: staffRows, error: staffError }, { data: totalsRows, error: totalsError }] = await Promise.all([
-      supabase.from('shift_templates').select('*').order('start_time'),
-      supabase.from('shifts').select('*').order('opened_at', { ascending: false }).limit(100),
-      supabase.from('staff_accounts').select('*').order('created_at', { ascending: false }),
-      supabase.rpc('get_shift_accountability_summary'),
-    ]);
-    if (templateError || shiftError || staffError) { toast.error(t('shiftLoadError')); return; }
-    setTemplates((templateRows ?? []) as Template[]);
-    setShifts((shiftRows ?? []) as Shift[]);
-    setStaff((staffRows ?? []) as StaffAccount[]);
-    setAccountability((totalsError ? [] : totalsRows ?? []) as Accountability[]);
+    try {
+      const [{ data: templateRows, error: templateError }, { data: shiftRows, error: shiftError }, { data: staffRows, error: staffError }, { data: totalsRows, error: totalsError }] = await Promise.all([
+        supabase.from('shift_templates').select('*').order('start_time'),
+        supabase.from('shifts').select('*').order('opened_at', { ascending: false }).limit(100),
+        supabase.from('staff_accounts').select('user_id,email,role,display_name,is_active').order('created_at', { ascending: false }),
+        supabase.rpc('get_shift_accountability_summary'),
+      ]);
+      const queryErrors = { shift_templates: templateError, shifts: shiftError, staff_accounts: staffError, get_shift_accountability_summary: totalsError };
+      if (templateError || shiftError || staffError) {
+        console.error('Failed to load shift management data:', queryErrors);
+        toast.error(t('shiftLoadError'));
+        return;
+      }
+      if (totalsError) console.error('Failed to load shift accountability summary:', totalsError);
+      // Empty shifts, templates, or staff_accounts are valid and render their empty states.
+      setTemplates((templateRows ?? []) as Template[]);
+      setShifts((shiftRows ?? []) as Shift[]);
+      setStaff((staffRows ?? []) as StaffAccount[]);
+      setAccountability((totalsError ? [] : totalsRows ?? []) as Accountability[]);
+    } catch (error) {
+      console.error('Unexpected error while loading shift management data:', error);
+      toast.error(t('shiftLoadError'));
+    }
   }, [t]);
   useEffect(() => { void load(); }, [load]);
 
@@ -154,7 +166,7 @@ export function ShiftManagementPage() {
       <form onSubmit={(event) => void addTemplate(event)} className="mt-4 grid gap-3 rounded-md bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-6"><input required name="name_ar" placeholder={t('shiftTemplate')} className="h-10 rounded-md border border-stone-300 bg-white px-3 text-sm" /><input required name="name_en" placeholder={t('shiftTemplate')} className="h-10 rounded-md border border-stone-300 bg-white px-3 text-sm" /><input required name="start_time" type="time" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><input required name="end_time" type="time" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><input name="grace_minutes" type="number" min="0" defaultValue="5" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><button disabled={busy} className="flex h-10 items-center justify-center gap-2 rounded-md bg-stone-900 px-3 text-sm font-bold text-white">{busy && <LoaderCircle className="size-4 animate-spin" />}{t('shiftAddTemplate')}</button></form>
     </section>
     <form onSubmit={(event) => void assignCashier(event)} className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2><p className="mt-1 text-sm text-stone-500">{t('staffRoleCashier')} · {t('staffEmail')}</p><div className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_auto]"><input required type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder={t('staffEmail')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><input value={staffName} onChange={(event) => setStaffName(event.target.value)} placeholder={t('staffName')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><button disabled={busy} className="flex h-11 items-center justify-center gap-2 rounded-md bg-stone-900 px-4 text-sm font-bold text-white"><UserPlus className="size-4" />{t('assignCashier')}</button></div></form>
-    {cashierAccounts.length > 0 && <section className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2><div className="mt-3 divide-y divide-stone-100">{cashierAccounts.map((account) => {
+    <section className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2>{cashierAccounts.length === 0 ? <p className="mt-3 text-sm text-stone-500">{t('staffNoCashiers')}</p> : <div className="mt-3 divide-y divide-stone-100">{cashierAccounts.map((account) => {
       const activeOwnerCount = staff.filter((entry) => entry.role === 'owner' && entry.is_active).length;
       const isCurrentOwner = account.user_id === currentUserId && account.role === 'owner';
       const isLastActiveOwner = account.role === 'owner' && account.is_active && activeOwnerCount <= 1;
@@ -162,7 +174,7 @@ export function ShiftManagementPage() {
       const activeDisabledReason = account.is_active && isCurrentOwner ? t('staffSelfChangeBlocked') : isLastActiveOwner ? t('staffLastOwnerBlocked') : undefined;
       const deleteDisabledReason = isCurrentOwner ? t('staffSelfChangeBlocked') : isLastActiveOwner ? t('staffLastOwnerBlocked') : undefined;
       return <div key={account.user_id} className="flex flex-wrap items-center justify-between gap-3 py-3"><div><p className="font-semibold text-stone-800">{account.display_name || account.email || account.user_id}</p><p dir="ltr" className="text-xs text-stone-500">{account.email}</p></div><div className="flex items-center gap-2"><span title={roleDisabledReason} className="inline-flex"><select value={account.role} onChange={(event) => void updateStaff(account, { role: event.target.value as 'owner' | 'cashier' })} aria-label={t('staffRoleCashier')} title={roleDisabledReason} disabled={Boolean(roleDisabledReason)} className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm disabled:cursor-not-allowed disabled:opacity-50"><option value="cashier">{t('staffRoleCashier')}</option><option value="owner">{t('staffRoleOwner')}</option></select></span><span title={activeDisabledReason} className="inline-flex"><button type="button" onClick={() => void updateStaff(account, { is_active: !account.is_active })} title={activeDisabledReason} disabled={Boolean(activeDisabledReason)} className={`h-10 rounded-md border px-3 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-50 ${account.is_active ? 'border-emerald-300 text-emerald-800' : 'border-stone-300 text-stone-500'}`}>{account.is_active ? t('active') : t('inactive')}</button></span><span title={deleteDisabledReason} className="inline-flex"><button type="button" onClick={() => void deleteStaff(account)} disabled={Boolean(deleteDisabledReason) || deletingStaffId === account.user_id} title={deleteDisabledReason ?? t('staffDelete')} aria-label={`${t('staffDelete')}: ${account.display_name || account.email || account.user_id}`} className="inline-flex h-10 items-center gap-1 rounded-md border border-red-200 px-3 text-xs font-bold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50">{deletingStaffId === account.user_id ? <LoaderCircle className="size-4 animate-spin" /> : <Trash2 className="size-4" />}{t('staffDelete')}</button></span></div></div>;
-    })}</div></section>}
+    })}</div>}</section>
     <section className="overflow-hidden rounded-lg border border-stone-200 bg-white">
       <div className="border-b border-stone-200 p-4"><h2 className="text-lg font-bold text-stone-900">{t('shiftAccountability')}</h2></div>
       <div className="overflow-x-auto"><table className="w-full min-w-[520px] text-start text-sm"><thead className="bg-stone-50 text-xs text-stone-500"><tr>{[t('staffName'), t('shiftTotalLate'), t('shiftTotalOvertime')].map((label) => <th key={label} className="px-4 py-3 text-start">{label}</th>)}</tr></thead><tbody className="divide-y divide-stone-100">{accountability.map((row) => <tr key={row.cashier_id}><td className="px-4 py-3 font-semibold text-stone-800">{row.cashier_name}</td><td className="px-4 py-3 font-bold tabular-nums text-amber-800">{formatDurationMinutes(Number(row.total_late_minutes), lang)}</td><td className="px-4 py-3 font-bold tabular-nums text-emerald-800">{formatDurationMinutes(Number(row.total_overtime_minutes), lang)}</td></tr>)}</tbody></table>{accountability.length === 0 && <p className="p-5 text-sm text-stone-500">{t('shiftNoAccountability')}</p>}</div>
@@ -181,6 +193,6 @@ export function ShiftManagementPage() {
           <td className="px-4 py-3 tabular-nums">{shift.actual_closing_cash_egp == null ? '—' : formatCurrency(Number(shift.actual_closing_cash_egp))}</td>
           <td className="px-4 py-3 tabular-nums">{shift.cash_variance_egp == null ? '—' : formatCurrency(Number(shift.cash_variance_egp))}</td>
         </tr>;
-      })}</tbody></table></div></section>
+      })}</tbody></table>{shifts.length === 0 && <p className="p-5 text-sm text-stone-500">{t('shiftNoRecords')}</p>}</div></section>
   </div>;
 }
