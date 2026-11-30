@@ -18,6 +18,7 @@ export function ShiftManagementPage() {
   const accessToken = useAuthStore((state) => state.session?.access_token ?? null);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [templateDraft, setTemplateDraft] = useState<Template | null>(null);
+  const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [accountability, setAccountability] = useState<Accountability[]>([]);
   const [staff, setStaff] = useState<StaffAccount[]>([]);
@@ -73,6 +74,46 @@ export function ShiftManagementPage() {
     if (error) { toast.error(t('shiftTemplateError')); return; }
     formElement.reset();
     await load();
+  }
+  async function deleteTemplate(template: Template) {
+    if (!window.confirm(t('shiftTemplateDeleteConfirm'))) return;
+
+    setDeletingTemplateId(template.id);
+    try {
+      const { data: linkedShift, error: checkError } = await supabase
+        .from('shifts')
+        .select('id')
+        .eq('template_id', template.id)
+        .limit(1)
+        .maybeSingle();
+      if (checkError) {
+        console.error('Could not check shift template references:', checkError);
+        toast.error(t('shiftTemplateDeleteError'));
+        return;
+      }
+      if (linkedShift) {
+        toast.error(t('shiftTemplateLinked'));
+        return;
+      }
+
+      const { error } = await supabase.from('shift_templates').delete().eq('id', template.id);
+      if (error) {
+        console.error('Could not delete shift template:', error);
+        if (error.code === '23503' || error.message.toLowerCase().includes('foreign key')) {
+          toast.error(t('shiftTemplateLinked'));
+          return;
+        }
+        toast.error(t('shiftTemplateDeleteError'));
+        return;
+      }
+      toast.success(t('shiftTemplateDeleted'));
+      await load();
+    } catch (error) {
+      console.error('Unexpected error while deleting shift template:', error);
+      toast.error(t('shiftTemplateDeleteError'));
+    } finally {
+      setDeletingTemplateId(null);
+    }
   }
   function staffErrorMessage(message: string) {
     const normalized = message.toLowerCase();
@@ -205,7 +246,7 @@ export function ShiftManagementPage() {
         <label className="text-xs font-semibold text-stone-600">{t('shiftGrace')}<input type="number" min="0" value={templateDraft.grace_minutes} onChange={(event) => setTemplateDraft({ ...templateDraft, grace_minutes: Number(event.target.value) })} className="mt-1 h-10 w-full rounded-md border border-stone-300 bg-white px-2 text-sm" /></label>
         <label className="flex items-center gap-2 text-xs font-semibold text-stone-600"><input type="checkbox" checked={templateDraft.is_active} onChange={(event) => setTemplateDraft({ ...templateDraft, is_active: event.target.checked })} />{t('active')}</label>
         <div className="flex items-end gap-2 lg:col-span-2"><button type="button" disabled={busy} onClick={() => void saveTemplate()} className="h-10 rounded-md bg-stone-900 px-4 text-sm font-bold text-white">{busy ? t('saving') : t('shiftTemplateSave')}</button><button type="button" onClick={() => setTemplateDraft(null)} className="h-10 rounded-md border border-stone-300 px-4 text-sm font-semibold text-stone-700">{t('shiftTemplateCancel')}</button></div>
-      </div> : <div key={template.id} className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-stone-200 p-4"><div><p className="font-bold text-stone-900">{lang === 'ar' ? template.name_ar : template.name_en} <span className="text-xs font-medium text-stone-500">· {template.start_time.slice(0, 5)}–{template.end_time.slice(0, 5)}</span></p><p className="mt-1 text-xs text-stone-500">{template.name_ar} / {template.name_en} · {t('shiftGrace')}: {new Intl.NumberFormat(lang).format(template.grace_minutes)} · {template.is_active ? t('active') : t('inactive')}</p></div><button type="button" onClick={() => setTemplateDraft({ ...template })} className="h-10 rounded-md border border-stone-300 px-4 text-sm font-semibold text-stone-700 hover:bg-stone-50">{t('shiftTemplateEdit')}</button></div>)}</div>
+      </div> : <div key={template.id} className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-stone-200 p-4"><div><p className="font-bold text-stone-900">{lang === 'ar' ? template.name_ar : template.name_en} <span className="text-xs font-medium text-stone-500">· {template.start_time.slice(0, 5)}–{template.end_time.slice(0, 5)}</span></p><p className="mt-1 text-xs text-stone-500">{template.name_ar} / {template.name_en} · {t('shiftGrace')}: {new Intl.NumberFormat(lang).format(template.grace_minutes)} · {template.is_active ? t('active') : t('inactive')}</p></div><div className="flex items-center gap-2"><button type="button" onClick={() => setTemplateDraft({ ...template })} className="h-10 rounded-md border border-stone-300 px-4 text-sm font-semibold text-stone-700 hover:bg-stone-50">{t('shiftTemplateEdit')}</button><button type="button" onClick={() => void deleteTemplate(template)} disabled={deletingTemplateId === template.id} className="inline-flex h-10 items-center gap-2 rounded-md border border-red-300 px-4 text-sm font-semibold text-red-800 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60">{deletingTemplateId === template.id && <LoaderCircle className="size-4 animate-spin" />}{t('shiftTemplateDelete')}</button></div></div>)}</div>
       <form onSubmit={(event) => void addTemplate(event)} className="mt-4 grid gap-3 rounded-md bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-6"><input required name="name_ar" placeholder={t('shiftTemplate')} className="h-10 rounded-md border border-stone-300 bg-white px-3 text-sm" /><input required name="name_en" placeholder={t('shiftTemplate')} className="h-10 rounded-md border border-stone-300 bg-white px-3 text-sm" /><input required name="start_time" type="time" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><input required name="end_time" type="time" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><input name="grace_minutes" type="number" min="0" defaultValue="5" className="h-10 rounded-md border border-stone-300 bg-white px-2 text-sm" /><button disabled={busy} className="flex h-10 items-center justify-center gap-2 rounded-md bg-stone-900 px-3 text-sm font-bold text-white">{busy && <LoaderCircle className="size-4 animate-spin" />}{t('shiftAddTemplate')}</button></form>
     </section>
     <form onSubmit={(event) => void assignCashier(event)} className="rounded-lg border border-stone-200 bg-white p-4 sm:p-6"><h2 className="text-lg font-bold text-stone-900">{t('staffManagement')}</h2><p className="mt-1 text-sm text-stone-500">{t('staffRoleCashier')} · {t('staffEmail')}</p><div className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto]"><input required value={staffName} onChange={(event) => setStaffName(event.target.value)} placeholder={t('staffName')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><input required type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder={t('staffEmail')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><input required type="password" autoComplete="new-password" minLength={6} value={staffPassword} onChange={(event) => setStaffPassword(event.target.value)} placeholder={t('staffPassword')} className="h-11 rounded-md border border-stone-300 px-3 text-sm" /><button type="submit" disabled={busy} className="flex h-11 items-center justify-center gap-2 rounded-md bg-stone-900 px-4 text-sm font-bold text-white disabled:opacity-60">{busy ? <LoaderCircle className="size-4 animate-spin" /> : <UserPlus className="size-4" />}{t('assignCashier')}</button></div></form>
