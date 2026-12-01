@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, Boxes, Coins, ShoppingBag, Clock3, CalendarDays, AlertTriangle } from 'lucide-react';
+import { ArrowUpRight, Boxes, Coins, ShoppingBag, Clock3, CalendarDays, AlertTriangle, Download, LoaderCircle } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import type { Order, OrderItem } from '../../lib/types';
 import { supabase } from '../../lib/supabase';
 import { useTranslation } from '../../i18n/useTranslation';
+import { exportFullAudit } from '../../utils/exportFullAudit';
 
 type Range = 'today' | '7days' | '30days' | 'all';
 type SummaryProduct = { name: string; units: number; revenue: number };
@@ -21,6 +22,20 @@ export function DashboardPage() {
   const [todayOrders, setTodayOrders] = useState<Array<{ channel: Order['channel']; created_at: string }>>([]);
   const [pendingOnlineCount, setPendingOnlineCount] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [exportingAudit, setExportingAudit] = useState(false);
+
+  async function handleAuditExport() {
+    setExportingAudit(true);
+    try {
+      await exportFullAudit(lang);
+      toast.success(t('auditExportSuccess'));
+    } catch (error) {
+      console.error('Full audit export failed:', error);
+      toast.error(t('auditExportError'));
+    } finally {
+      setExportingAudit(false);
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -110,7 +125,7 @@ export function DashboardPage() {
     { label: t('opsOutOfStock'), value: new Intl.NumberFormat(lang).format(outOfStock), icon: AlertTriangle, tone: outOfStock > 0 ? 'bg-red-50 text-red-700' : 'bg-emerald-50 text-emerald-700', link: '/admin/inventory?stock=out' },
   ];
 
-  return <section dir={dir} className="space-y-6 tabular-nums"><div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-2xl font-black">{t('dashboardTitle')}</h1><p className="mt-1 text-sm text-stone-500">{t('dashboard')}</p></div><div className="flex flex-wrap gap-2">{rangeOptions.map((option) => <button key={option.id} onClick={() => setRange(option.id)} className={`min-h-11 rounded-lg px-3 py-2 text-sm font-semibold ${range === option.id ? 'bg-stone-900 text-white' : 'border border-stone-200 bg-white text-stone-600'}`}>{t(option.key)}</button>)}</div></div>
+  return <section dir={dir} className="space-y-6 tabular-nums"><div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-2xl font-black">{t('dashboardTitle')}</h1><p className="mt-1 text-sm text-stone-500">{t('dashboard')}</p></div><div className="flex w-full flex-wrap items-center gap-2 sm:w-auto"><button type="button" onClick={() => void handleAuditExport()} disabled={exportingAudit} className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-[#B89650]/50 bg-white px-3 py-2 text-sm font-bold text-stone-800 transition hover:border-[#B89650] hover:shadow-sm disabled:cursor-wait disabled:opacity-60 sm:w-auto">{exportingAudit ? <LoaderCircle className="size-4 animate-spin" /> : <Download className="size-4" />}{exportingAudit ? t('auditExporting') : t('auditExport')}</button><div className="flex w-full flex-wrap gap-2 sm:w-auto">{rangeOptions.map((option) => <button key={option.id} onClick={() => setRange(option.id)} className={`min-h-11 flex-1 rounded-lg px-3 py-2 text-sm font-semibold sm:flex-none ${range === option.id ? 'bg-stone-900 text-white' : 'border border-stone-200 bg-white text-stone-600'}`}>{t(option.key)}</button>)}</div></div></div>
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{operationsCards.map(({ label, value, sub, icon: Icon, tone, link }) => <Link key={label} to={link ?? '/admin/dashboard'} className="group cursor-pointer rounded-lg border border-stone-200 bg-white p-4 transition hover:-translate-y-0.5 hover:border-[#C8A86A] hover:shadow-md"><div className="flex items-center justify-between gap-2"><span className="text-xs font-semibold text-stone-500">{label}</span><span className={`grid size-9 place-items-center rounded-md ${tone}`}><Icon className="size-4" /></span></div><div className="mt-3 flex items-center justify-between"><p className="text-xl font-black text-stone-900">{value}</p>{link?.includes('inventory') && <ArrowUpRight className="size-4 text-stone-400 transition group-hover:text-[#9A7A3D]" />}</div>{sub && <p className="mt-1 text-[11px] text-stone-500">{sub}</p>}</Link>)}</div>
     <div className="grid min-w-0 grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">{cards.map(({ label, value, sub, icon: Icon, tone, link }) => <Link key={label} to={link ?? '#'} onClick={link ? undefined : (e) => e.preventDefault()} className={`rounded-2xl border border-stone-200 bg-white p-5 shadow-sm ${link ? 'group cursor-pointer transition hover:-translate-y-0.5 hover:border-[#C8A86A] hover:shadow-md' : ''}`}><div className="flex items-center justify-between"><span className="text-sm font-semibold text-stone-500">{label}</span><span className={`grid size-10 place-items-center rounded-xl ${tone}`}><Icon className="size-5" /></span></div><div className="mt-4 flex items-center justify-between"><p className="text-2xl font-black text-stone-900">{value}</p>{link && <ArrowUpRight className="size-4 text-stone-400 transition group-hover:text-[#9A7A3D]" />}</div>{sub && <p className="mt-1 text-xs text-stone-500">{sub}</p>}</Link>)}</div>
     <section className="grid gap-3 rounded-lg border border-stone-200 bg-white p-4 sm:grid-cols-4"><div><p className="text-xs text-stone-500">{t('profitGross')}</p><p className="mt-1 font-bold tabular-nums text-stone-900">{formatCurrency(analytics.grossProfit)}</p></div><div><p className="text-xs text-stone-500">{t('profitReturns')}</p><p className="mt-1 font-bold tabular-nums text-amber-800">− {formatCurrency(returnTotal)}</p></div><div><p className="text-xs text-stone-500">{t('profitExpenses')}</p><p className="mt-1 font-bold tabular-nums text-red-700">− {formatCurrency(expenseTotal)}</p></div><div><p className="text-xs font-semibold text-stone-600">{t('profitNet')}</p><p className="mt-1 text-lg font-black tabular-nums text-[#9A7A3D]">{formatCurrency(analytics.profit)}</p></div></section>
