@@ -8,7 +8,6 @@ import { usePosCart, type PosCartItem } from '../../store/usePosCart';
 import { AlternativesModal } from '../../components/ui/AlternativesModal';
 import type { AlternativeVariant, TaggedProduct } from '../../utils/getSimilarAlternatives';
 import { formatVariantLabel } from '../../utils/formatVariantLabel';
-import { useHeldPosCarts, type HeldPosCart } from '../../store/useHeldPosCarts';
 import { normalizeEgyptianPhone } from '../../utils/normalizeEgyptianPhone';
 import { ShiftControls } from './ShiftControls';
 import { useStaffStore } from '../../store/staffStore';
@@ -18,6 +17,18 @@ import { QuickReturnModal } from './QuickReturnModal';
 type CatalogProduct = Product & { variants: ProductVariant[] };
 type CategoryFilter = 'all' | 'sneakers' | 'bags';
 type PosPaymentMethod = Extract<PaymentMethod, 'cash' | 'instapay'>;
+type HeldPosCart = {
+  id: string;
+  items: PosCartItem[];
+  customer_name: string | null;
+  customer_phone: string | null;
+  payment_method: PosPaymentMethod;
+  discount_mode: 'amount' | 'final' | null;
+  discount_input: string | null;
+  created_by_name: string;
+  created_at: string;
+  subtotal: number;
+};
 
 interface PosReceipt {
   orderId: string;
@@ -50,10 +61,8 @@ export function PosPage() {
   const clearCart = usePosCart((state) => state.clearCart);
   const restoreItems = usePosCart((state) => state.restoreItems);
   const subtotal = usePosCart((state) => state.subtotal());
-  const allHeldCarts = useHeldPosCarts((state) => state.carts);
-  const heldCarts = useMemo(() => allHeldCarts.filter((cart) => cart.cashierId === userId), [allHeldCarts, userId]);
-  const holdCart = useHeldPosCarts((state) => state.holdCart);
-  const removeHeldCart = useHeldPosCarts((state) => state.removeHeldCart);
+  const [heldCarts, setHeldCarts] = useState<HeldPosCart[]>([]);
+  const [holdingCart, setHoldingCart] = useState(false);
   const [products, setProducts] = useState<CatalogProduct[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -102,6 +111,24 @@ export function PosPage() {
     setLoading(false);
   }, [loadErrorMessage, syncStock]);
 
+  const loadHeldCarts = useCallback(async () => {
+    if (!userId) { setHeldCarts([]); return; }
+    const { data, error } = await supabase.from('held_orders')
+      .select('id,items,customer_name,note,subtotal,created_by,created_by_name,shift_id,created_at,customer_phone,payment_method,discount_mode,discount_input')
+      .order('created_at', { ascending: false });
+    if (error) {
+      console.error('[PosPage] Held invoices query failed:', error);
+      toast.error(t('posHeldLoadError'));
+      return;
+    }
+    setHeldCarts((data ?? []).map((row) => ({
+      ...row,
+      items: Array.isArray(row.items) ? row.items as unknown as PosCartItem[] : [],
+      payment_method: row.payment_method as PosPaymentMethod,
+      discount_mode: row.discount_mode as 'amount' | 'final' | null,
+    })));
+  }, [t, userId]);
+
   useEffect(() => {
     void loadCatalog();
     const channel = supabase.channel('pos-catalog-changes')
@@ -119,6 +146,15 @@ export function PosPage() {
     setDiscountInput('');
     setCheckoutOpen(false);
   }, [userId, clearCart]);
+
+  useEffect(() => {
+    if (!userId) return;
+    void loadHeldCarts();
+    const channel = supabase.channel(`held-orders-${userId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'held_orders' }, () => void loadHeldCarts())
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [loadHeldCarts, userId]);
 
   const refreshShift = useCallback(async () => {
     if (!userId) { setShiftOpen(false); setShiftId(null); return; }
@@ -180,10 +216,32 @@ export function PosPage() {
   const changeDue = Math.max(0, effectiveTendered - posTotal);
   const amountShort = Math.max(0, posTotal - effectiveTendered);
 
-  function parkCurrentCart() {
-    if (items.length === 0) return;
-    if (!userId) return;
-    holdCart({ cashierId: userId, items: items.map((item) => ({ ...item })), customerName, customerPhone, paymentMethod, itemCount: items.reduce((count, item) => count + item.qty, 0), total: posTotal, discountMode, discountInput });
+  async function parkCurrentCart() {
+    if (items.length === 0 || !userId || holdingCart) return;
+    setHoldingCart(true);
+    const currentUser = useAuthStore.getState().user;
+    const metadataName = currentUser?.user_metadata?.display_name;
+    const createdByName = typeof metadataName === 'string' && metadataName.trim() ? metadataName.trim() : userEmail || t('posReceiptCashier');
+    const { error } = await supabase.from('held_orders').insert({
+      items: items.map((item) => ({ ...item })),
+      customer_name: customerName.trim() || null,
+      customer_phone: customerPhone.trim() || null,
+      payment_method: paymentMethod,
+      subtotal,
+      created_by: userId,
+      created_by_name: createdByName,
+      shift_id: shiftId,
+      discount_mode: discountMode,
+      discount_input: discountInput || null,
+      note: null,
+    });
+    setHoldingCart(false);
+    if (error) {
+      console.error('[PosPage] Could not hold invoice:', error);
+      toast.error(t('posHeldSaveError'));
+      return;
+    }
+    await loadHeldCarts();
     clearCart();
     setCustomerName('');
     setCustomerPhone('');
@@ -193,7 +251,7 @@ export function PosPage() {
     toast.success(t('posHeldSaved'));
   }
 
-  function resumeHeldCart(cart: HeldPosCart) {
+  async function resumeHeldCart(cart: HeldPosCart) {
     if (items.length > 0) {
       toast.error(t('posHeldCartRequiresEmpty'));
       return;
@@ -206,17 +264,33 @@ export function PosPage() {
       const product = products.find((entry) => entry.id === variant.product_id);
       return [{ ...item, productName: product?.name ?? item.productName, color: variant.color, size: variant.size, unitPrice: variant.unit_sell_price, maxStock: variant.stock_qty, qty: Math.min(item.qty, variant.stock_qty) }];
     });
+    const { error } = await supabase.from('held_orders').delete().eq('id', cart.id);
+    if (error) {
+      console.error('[PosPage] Could not resume held invoice:', error);
+      toast.error(t('posHeldDeleteError'));
+      return;
+    }
     restoreItems(availableItems);
-    setCustomerName(cart.customerName);
-    setCustomerPhone(cart.customerPhone);
-    setPaymentMethod(cart.paymentMethod);
-    setDiscountMode(cart.discountMode ?? 'amount');
-    setDiscountInput(cart.discountInput ?? '');
-    removeHeldCart(cart.id);
+    setCustomerName(cart.customer_name ?? '');
+    setCustomerPhone(cart.customer_phone ?? '');
+    setPaymentMethod(cart.payment_method);
+    setDiscountMode(cart.discount_mode ?? 'amount');
+    setDiscountInput(cart.discount_input ?? '');
+    await loadHeldCarts();
     setHeldCartsOpen(false);
     if (changed) toast.warning(t('posHeldStockChanged'));
     else toast.success(t('posHeldRestored'));
     searchRef.current?.focus();
+  }
+
+  async function discardHeldCart(id: string) {
+    const { error } = await supabase.from('held_orders').delete().eq('id', id);
+    if (error) {
+      console.error('[PosPage] Could not delete held invoice:', error);
+      toast.error(t('posHeldDeleteError'));
+      return;
+    }
+    await loadHeldCarts();
   }
   const addAlternative = (product: TaggedProduct, variant: AlternativeVariant) => {
     if (!canSell) { toast.error(t('shiftRequired')); return; }
@@ -389,11 +463,18 @@ export function PosPage() {
       </div>
       <div className="shrink-0 space-y-3 border-t border-stone-200 p-4 sm:p-5"><div className="space-y-2"><div className="flex justify-between text-sm text-stone-500"><span>{t('posSubtotal')}</span><span>{formatCurrency(subtotal)}</span></div>{discountAmount > 0 && <div className="flex justify-between text-sm text-rose-700"><span>{t('posReceiptDiscount')}</span><span>− {formatCurrency(discountAmount)}</span></div>}<div className="flex items-center justify-between text-base font-black text-stone-900"><span>{t('posTotal')}</span><span>{formatCurrency(posTotal)}</span></div></div>
         <button type="button" disabled={!canSell || items.length === 0 || !discountInputValid || submitting} onClick={() => { setCashTendered(''); setCheckoutOpen(true); }} className="flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-stone-900 px-4 py-3 text-sm font-bold text-white transition hover:bg-stone-800 disabled:cursor-not-allowed disabled:bg-stone-300">{t('posCompleteSale')}</button>
-        <div className="flex items-center justify-between gap-2"><button type="button" disabled={items.length === 0 || submitting} onClick={parkCurrentCart} className="min-h-11 flex-1 rounded-lg border border-stone-200 px-3 text-xs font-semibold text-stone-600 transition hover:bg-stone-50 disabled:opacity-40">{t('posHoldCart')}</button><span className="hidden items-center rounded-md border border-stone-200 bg-white px-2 py-1 text-[10px] text-stone-400 lg:inline-flex">{t('posCheckoutHint')}</span></div>
+        <div className="flex items-center justify-between gap-2"><button type="button" disabled={items.length === 0 || submitting || holdingCart} onClick={() => void parkCurrentCart()} className="min-h-11 flex-1 rounded-lg border border-stone-200 px-3 text-xs font-semibold text-stone-600 transition hover:bg-stone-50 disabled:opacity-40">{holdingCart ? t('saving') : t('posHoldCart')}</button><span className="hidden items-center rounded-md border border-stone-200 bg-white px-2 py-1 text-[10px] text-stone-400 lg:inline-flex">{t('posCheckoutHint')}</span></div>
       </div>
     </aside>
     {alternativesTarget && <AlternativesModal targetProduct={alternativesTarget} requestedVariant={requestedVariant} allActiveProducts={products} mode="pos" onClose={() => setAlternativesRequest(null)} onAdd={addAlternative} />}
-    {heldCartsOpen && <div dir={dir} role="presentation" className="fixed inset-0 z-[70] grid place-items-center bg-stone-950/50 p-3 sm:p-6" onMouseDown={(event) => { if (event.target === event.currentTarget) setHeldCartsOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="held-carts-title" className="dialog-panel max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-stone-200 bg-white shadow-2xl"><header className="sticky top-0 flex items-center justify-between border-b border-stone-200 bg-white px-5 py-4"><h2 id="held-carts-title" className="text-lg font-black">{t('posHeldCarts').replace('{count}', new Intl.NumberFormat(lang).format(heldCarts.length))}</h2><button type="button" onClick={() => setHeldCartsOpen(false)} aria-label={t('closeMenu')} className="grid size-11 place-items-center rounded-md text-stone-500 hover:bg-stone-100"><X className="size-5" /></button></header>{heldCarts.length === 0 ? <p className="p-10 text-center text-sm text-stone-500">{t('posHeldEmpty')}</p> : <div className="space-y-3 p-4 sm:p-5">{heldCarts.map((cart) => <article key={cart.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-stone-200 p-4"><div className="min-w-0"><p className="font-bold text-stone-900">{cart.customerName || t('posWalkInCustomer')}</p><p className="mt-1 flex items-center gap-1.5 text-xs text-stone-500"><CalendarClock className="size-3.5" />{t('posHeldAt')}: {new Intl.DateTimeFormat(lang, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(cart.createdAt))}</p><p className="mt-1 text-xs text-stone-500">{t('posHeldItems')}: {new Intl.NumberFormat(lang).format(cart.itemCount)} · {t('posHeldTotal')}: {formatCurrency(cart.total)}</p></div><div className="flex items-center gap-2"><button type="button" disabled={items.length > 0} title={items.length > 0 ? t('posHeldCartRequiresEmpty') : undefined} onClick={() => resumeHeldCart(cart)} className="min-h-11 rounded-lg bg-stone-900 px-3 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">{t('posHeldResume')}</button><button type="button" onClick={() => removeHeldCart(cart.id)} className="min-h-11 rounded-lg border border-stone-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50">{t('posHeldDiscard')}</button></div></article>)}</div>}</section></div>}
+    {heldCartsOpen && <div dir={dir} role="presentation" className="fixed inset-0 z-[70] grid place-items-center bg-stone-950/50 p-3 sm:p-6" onMouseDown={(event) => { if (event.target === event.currentTarget) setHeldCartsOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="held-carts-title" className="dialog-panel max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-stone-200 bg-white shadow-2xl"><header className="sticky top-0 flex items-center justify-between border-b border-stone-200 bg-white px-5 py-4"><h2 id="held-carts-title" className="text-lg font-black">{t('posHeldCarts').replace('{count}', new Intl.NumberFormat(lang).format(heldCarts.length))}</h2><button type="button" onClick={() => setHeldCartsOpen(false)} aria-label={t('closeMenu')} className="grid size-11 place-items-center rounded-md text-stone-500 hover:bg-stone-100"><X className="size-5" /></button></header>{heldCarts.length === 0 ? <p className="p-10 text-center text-sm text-stone-500">{t('posHeldEmpty')}</p> : <div className="space-y-3 p-4 sm:p-5">{heldCarts.map((cart) => {
+      const input = cart.discount_input?.trim() ? Number(cart.discount_input) : cart.discount_mode === 'final' ? cart.subtotal : 0;
+      const discountValid = Number.isFinite(input) && input >= 0 && input <= cart.subtotal;
+      const discount = discountValid ? cart.discount_mode === 'final' ? cart.subtotal - input : input : 0;
+      const cartTotal = cart.subtotal - discount;
+      const itemCount = cart.items.reduce((count, item) => count + item.qty, 0);
+      return <article key={cart.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-stone-200 p-4"><div className="min-w-0"><p className="font-bold text-stone-900">{cart.customer_name || t('posWalkInCustomer')}</p><p className="mt-1 flex items-center gap-1.5 text-xs text-stone-500"><CalendarClock className="size-3.5" />{t('posHeldAt')}: {new Intl.DateTimeFormat(lang, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(cart.created_at))}</p><p className="mt-1 text-xs text-stone-500">{t('posHeldBy')}: {cart.created_by_name}</p><p className="mt-1 text-xs text-stone-500">{t('posHeldItems')}: {new Intl.NumberFormat(lang).format(itemCount)} · {t('posHeldTotal')}: {formatCurrency(cartTotal)}</p></div><div className="flex items-center gap-2"><button type="button" disabled={items.length > 0} title={items.length > 0 ? t('posHeldCartRequiresEmpty') : undefined} onClick={() => void resumeHeldCart(cart)} className="min-h-11 rounded-lg bg-stone-900 px-3 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">{t('posHeldResume')}</button><button type="button" onClick={() => void discardHeldCart(cart.id)} className="min-h-11 rounded-lg border border-stone-200 px-3 text-xs font-semibold text-red-700 hover:bg-red-50">{t('posHeldDiscard')}</button></div></article>;
+    })}</div>}</section></div>}
     {checkoutOpen && <div dir={dir} role="presentation" className="fixed inset-0 z-[75] grid place-items-center bg-stone-950/55 p-3 sm:p-6" onMouseDown={(event) => { if (event.target === event.currentTarget && !submitting) setCheckoutOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="pos-confirm-title" className="dialog-panel max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-lg border border-stone-200 bg-white p-5 shadow-2xl sm:p-7"><header className="mb-5 flex items-center justify-between gap-3"><h2 id="pos-confirm-title" className="text-xl font-black text-stone-900">{t('posConfirmTitle')}</h2><button type="button" disabled={submitting} onClick={() => setCheckoutOpen(false)} aria-label={t('closeMenu')} className="grid size-11 place-items-center rounded-md text-stone-500 hover:bg-stone-100"><X className="size-5" /></button></header><div className="mb-5 space-y-2 border-b border-stone-100 pb-4"><div className="flex justify-between text-sm text-stone-500"><span>{t('posSubtotal')}</span><span>{formatCurrency(subtotal)}</span></div>{discountAmount > 0 && <div className="flex justify-between text-sm text-rose-700"><span>{t('posReceiptDiscount')}</span><span>− {formatCurrency(discountAmount)}</span></div>}<div className="flex items-center justify-between text-lg"><span className="font-semibold text-stone-600">{t('posTotal')}</span><span className="text-2xl font-black text-stone-900">{formatCurrency(posTotal)}</span></div>{!discountInputValid && <p role="alert" className="text-xs font-semibold text-red-700">{t('posDiscountInvalid')}</p>}</div><fieldset><legend className="mb-3 text-sm font-bold text-stone-700">{t('posPaymentMethod')}</legend><div className="grid grid-cols-3 gap-2"><button type="button" aria-pressed={paymentMethod === 'cash'} onClick={() => { setPaymentMethod('cash'); setCashTendered(''); }} className={`flex min-h-12 items-center justify-center gap-2 rounded-lg border px-2 text-sm font-bold ${paymentMethod === 'cash' ? 'border-rose-400 bg-rose-50 text-rose-800' : 'border-stone-200 text-stone-600 hover:bg-stone-50'}`}><Banknote className="size-4" />{t('posCash')}</button><button type="button" aria-pressed={paymentMethod === 'instapay'} onClick={() => setPaymentMethod('instapay')} className={`flex min-h-12 items-center justify-center gap-2 rounded-lg border px-2 text-sm font-bold ${paymentMethod === 'instapay' ? 'border-rose-400 bg-rose-50 text-rose-800' : 'border-stone-200 text-stone-600 hover:bg-stone-50'}`}>{t('posInstaPay')}</button><button type="button" disabled title={t('posCardUnavailable')} className="flex min-h-12 cursor-not-allowed items-center justify-center gap-2 rounded-lg border border-stone-200 px-2 text-sm font-bold text-stone-400 opacity-60"><CreditCard className="size-4" />{t('posCard')}</button></div><p className="mt-2 text-xs text-stone-500">{t('posCardUnavailable')}</p></fieldset>{paymentMethod === 'cash' && <section className="mt-5 rounded-lg border border-stone-200 bg-stone-50 p-4"><label className="block text-sm font-semibold text-stone-700">{t('posCashTendered')}<input type="number" inputMode="decimal" min="0" step="0.01" value={cashTendered} onChange={(event) => setCashTendered(event.target.value)} className="mt-2 h-12 w-full rounded-lg border border-stone-300 bg-white px-3 text-start text-lg font-bold outline-none focus:border-rose-500" /></label><div className="mt-3 flex flex-wrap gap-2"><button type="button" onClick={() => setCashTendered(posTotal.toFixed(2))} className="min-h-11 rounded-md border border-stone-300 bg-white px-3 text-xs font-bold">{t('posExactAmount')}</button>{[200, 500, 1000, 2000].map((amount) => <button key={amount} type="button" onClick={() => setCashTendered(String(amount))} className="min-h-11 rounded-md border border-stone-300 bg-white px-3 text-xs font-semibold">{formatCurrency(amount)}</button>)}</div><div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-3"><span className="font-semibold text-stone-700">{t('posChangeDue')}</span><span className="text-2xl font-black text-emerald-700">{formatCurrency(changeDue)}</span></div>{cashTendered !== '' && effectiveTendered < posTotal && <p role="alert" className="mt-2 text-sm font-semibold text-red-700">{t('posAmountShort')}: {formatCurrency(amountShort)}</p>}</section>}<div className="mt-6 grid gap-2 sm:grid-cols-2"><button type="button" disabled={submitting || items.length === 0 || !discountInputValid || (paymentMethod === 'cash' && effectiveTendered < posTotal)} onClick={() => void completeSale()} className="flex min-h-12 items-center justify-center gap-2 rounded-lg bg-stone-900 px-4 py-3 text-sm font-bold text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50">{submitting && <LoaderCircle className="size-4 animate-spin" />}{submitting ? t('posCompletingSale') : t('posConfirmSale')}</button><button type="button" disabled={submitting} onClick={() => setCheckoutOpen(false)} className="min-h-12 rounded-lg border border-stone-200 px-4 py-3 text-sm font-semibold text-stone-600 hover:bg-stone-50">{t('posBackToSale')}</button></div></section></div>}
     {quickReturnOpen && <QuickReturnModal products={products} shiftId={shiftId} initialOrderId={quickReturnOrderId} onClose={() => setQuickReturnOpen(false)} onComplete={() => { void loadCatalog(false); if (receiptsOpen) void loadRecentReceipts(); }} />}
     {receiptsOpen && <div dir={dir} role="presentation" className="fixed inset-0 z-[85] flex justify-end bg-stone-950/50" onMouseDown={(event) => { if (event.target === event.currentTarget) setReceiptsOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="recent-receipts-title" className="h-full w-full max-w-xl overflow-y-auto bg-white p-4 shadow-2xl sm:p-6"><header className="sticky top-0 z-10 flex items-center justify-between border-b border-stone-200 bg-white py-3"><h2 id="recent-receipts-title" className="text-lg font-black">{t('posRecentReceipts')}</h2><button type="button" onClick={() => setReceiptsOpen(false)} aria-label={t('closeMenu')} className="grid size-11 place-items-center rounded-md hover:bg-stone-100"><X /></button></header>{!shiftId ? <p className="p-8 text-center text-sm text-stone-500">{t('shiftRequired')}</p> : recentReceipts.length === 0 ? <p className="p-8 text-center text-sm text-stone-500">{t('posNoRecentReceipts')}</p> : <div className="divide-y divide-stone-100">{recentReceipts.map((order) => <article key={order.id} className="flex flex-wrap items-center justify-between gap-3 py-4"><div><p className="font-bold">#{order.order_number} · {order.customer_name}</p><p className="mt-1 text-xs text-stone-500">{new Intl.DateTimeFormat(lang, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(order.created_at))} · {formatCurrency(Number(order.total_egp))}</p></div><div className="flex gap-2"><button type="button" onClick={() => void reprintReceipt(order)} className="inline-flex min-h-10 items-center gap-1 rounded-md border border-stone-300 px-3 text-xs font-bold"><Printer className="size-4" />{t('posReprintReceipt')}</button><button type="button" onClick={() => { setQuickReturnOrderId(order.id); setReceiptsOpen(false); setQuickReturnOpen(true); }} className="inline-flex min-h-10 items-center gap-1 rounded-md border border-amber-700/30 bg-amber-50 px-3 text-xs font-bold text-amber-900"><RotateCcw className="size-4" />{t('posReceiptReturn')}</button></div></article>)}</div>}</section></div>}    {receipt && <div dir={dir} role="presentation" className="fixed inset-0 z-[80] grid place-items-center bg-stone-950/55 p-3 sm:p-6" onMouseDown={(event) => { if (event.target === event.currentTarget) startNewSale(); }}><section id="pos-receipt-print" role="dialog" aria-modal="true" aria-labelledby="pos-receipt-title" className="dialog-panel max-h-[94vh] w-full max-w-md overflow-y-auto rounded-lg border border-stone-200 bg-white p-5 shadow-2xl"><header className="mb-4 flex items-start justify-between gap-3 border-b border-dashed border-stone-300 pb-4"><div className="text-start"><img src="/logo-mark-transparent.png" alt="" className="mb-1 size-9 object-contain [filter:grayscale(1)_brightness(0.45)]" /><p className="text-lg font-black tracking-wide text-stone-900">Different Store<span className="text-rose-700">.</span></p><h2 id="pos-receipt-title" className="mt-1 text-sm font-bold text-stone-700">{t('posReceiptTitle')}</h2></div><button type="button" onClick={startNewSale} aria-label={t('closeMenu')} className="receipt-actions grid size-11 place-items-center rounded-md text-stone-500 hover:bg-stone-100"><X className="size-5" /></button></header><div className="space-y-2 border-b border-dashed border-stone-300 pb-4 text-xs"><div className="flex justify-between gap-3"><span className="text-stone-500">{t('posReceiptOrder')}</span><b dir="ltr">{receipt.orderNumber}</b></div><div className="flex justify-between gap-3"><span className="text-stone-500">{t('posReceiptDate')}</span><span>{new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(receipt.createdAt))}</span></div><div className="flex justify-between gap-3"><span className="text-stone-500">{t('posReceiptCustomer')}</span><span>{receipt.customerName}</span></div><div className="flex justify-between gap-3"><span className="text-stone-500">{t('posReceiptCashier')}</span><span>{receipt.cashierName}</span></div></div><div className="space-y-3 border-b border-dashed border-stone-300 py-4">{receipt.items.map((item, index) => <div key={`${item.variantId}-${index}`} className="flex justify-between gap-3 text-xs"><div className="min-w-0"><p className="font-bold text-stone-800">{item.productName}</p><p className="mt-0.5 text-stone-500">{formatVariantLabel(item.color, item.size, t)} · {item.sku} · {t('posQuantity')}: {new Intl.NumberFormat(lang).format(item.qty)}</p></div><b className="shrink-0">{formatCurrency(item.unitPrice * item.qty)}</b></div>)}</div><div className="space-y-2 py-4 text-sm"><div className="flex justify-between"><span>{t('posReceiptPayment')}</span><b>{t(receipt.paymentMethod === 'cash' ? 'posReceiptCash' : 'posReceiptInstaPay')}</b></div>{receipt.cashTendered !== null && <><div className="flex justify-between"><span>{t('posReceiptTendered')}</span><span>{formatCurrency(receipt.cashTendered)}</span></div><div className="flex justify-between"><span>{t('posReceiptChange')}</span><span>{formatCurrency(receipt.changeDue)}</span></div></>}<div className="flex justify-between"><span>{t('posSubtotal')}</span><span>{formatCurrency(receipt.subtotal)}</span></div><div className="flex justify-between"><span>{t('posReceiptDiscount')}</span><span>− {formatCurrency(receipt.discountAmount)}</span></div><div className="flex justify-between border-t border-stone-300 pt-3 text-base font-black"><span>{t('posReceiptTotal')}</span><span>{formatCurrency(receipt.total)}</span></div></div><p className="border-t border-dashed border-stone-300 py-3 text-center text-xs text-stone-600">{t('posReceiptThanks')}</p><div className="receipt-actions mt-2 space-y-3 border-t border-stone-100 pt-4"><label className="block text-start text-xs font-semibold text-stone-600">{t('posReceiptWhatsAppPhone')}<input type="tel" inputMode="tel" dir="ltr" value={receiptPhone} onChange={(event) => setReceiptPhone(event.target.value)} onBlur={() => setReceiptPhoneTouched(true)} placeholder={t('posCustomerPhonePlaceholder')} className="mt-1.5 h-11 w-full rounded-lg border border-stone-300 px-3 text-start text-sm" />{receiptPhoneTouched && receiptPhone.trim() !== '' && !normalizeEgyptianPhone(receiptPhone) && <span className="mt-1 block text-xs text-red-700">{t('posReceiptPhoneInvalid')}</span>}</label><button type="button" onClick={sendReceiptToWhatsApp} className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-emerald-700/30 bg-emerald-50 px-3 text-sm font-bold text-emerald-800 hover:bg-emerald-100"><MessageCircle className="size-4" />{t('posReceiptWhatsApp')}</button><div className="grid gap-2 sm:grid-cols-2"><button type="button" onClick={() => window.print()} className="flex min-h-12 items-center justify-center gap-2 rounded-lg border border-stone-200 px-3 text-sm font-semibold text-stone-700 hover:bg-stone-50"><Printer className="size-4" />{t('posPrintReceipt')}</button><button type="button" onClick={startNewSale} className="flex min-h-12 items-center justify-center gap-2 rounded-lg bg-stone-900 px-3 text-sm font-bold text-white hover:bg-stone-800"><CheckCircle2 className="size-4" />{t('posReceiptNewSale')}</button></div></div></section></div>}

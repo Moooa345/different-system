@@ -6,6 +6,7 @@ import { useTranslation } from '../../i18n/useTranslation';
 import type { TranslationKey } from '../../i18n/translations';
 import { formatDurationMinutes } from '../../utils/formatDurationMinutes';
 import { useAuthStore } from '../../store/authStore';
+import { useStaffStore } from '../../store/staffStore';
 
 type Template = { id: string; name_ar: string; name_en: string; start_time: string; end_time: string; grace_minutes: number; is_active: boolean };
 type Shift = { id: string; cashier_name: string | null; cashier_id: string; scheduled_start_at: string; scheduled_end_at: string | null; opened_at: string; closed_at: string | null; status: string; punctuality_status: 'early' | 'on_time' | 'late'; punctuality_diff_minutes: number; checkout_status: 'overtime' | 'on_time' | 'early_leave' | null; checkout_diff_minutes: number | null; opening_cash_egp: number; expected_cash_egp: number | null; actual_closing_cash_egp: number | null; cash_variance_egp: number | null };
@@ -15,6 +16,7 @@ type Accountability = { cashier_id: string; cashier_name: string; total_late_min
 export function ShiftManagementPage() {
   const { t, lang, dir, formatCurrency } = useTranslation();
   const currentUserId = useAuthStore((state) => state.user?.id ?? null);
+  const role = useStaffStore((state) => state.role);
   const accessToken = useAuthStore((state) => state.session?.access_token ?? null);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [templateDraft, setTemplateDraft] = useState<Template | null>(null);
@@ -27,6 +29,7 @@ export function ShiftManagementPage() {
   const [staffPassword, setStaffPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
+  const [forcingShiftId, setForcingShiftId] = useState<string | null>(null);
   const load = useCallback(async () => {
     try {
       const [{ data: templateRows, error: templateError }, { data: shiftRows, error: shiftError }, { data: staffRows, error: staffError }, { data: totalsRows, error: totalsError }] = await Promise.all([
@@ -131,6 +134,52 @@ export function ShiftManagementPage() {
     if (normalized.includes('sales or shift history')) return t('staffDeleteHasHistory');
     return t('staffOperationFailed').replace('{message}', message);
   }
+  async function cashierHasOpenShift(account: StaffAccount) {
+    if (account.role !== 'cashier') return false;
+    const { data, error } = await supabase.from('shifts')
+      .select('id,opened_at')
+      .eq('cashier_id', account.user_id)
+      .eq('status', 'open')
+      .maybeSingle();
+    if (error) {
+      console.error('Could not check cashier open shift:', error);
+      toast.error(t('shiftLoadError'));
+      return true;
+    }
+    if (!data) return false;
+    const openedAt = new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(data.opened_at));
+    toast.error(t('staffOpenShiftBlocked').replace('{name}', account.display_name || account.email || account.user_id).replace('{time}', openedAt));
+    return true;
+  }
+  async function forceCloseShift(shift: Shift) {
+    if (role !== 'owner' || shift.status !== 'open') return;
+    const cashierName = shift.cashier_name || shift.cashier_id;
+    if (!window.confirm(t('shiftForceCloseConfirm').replace('{name}', cashierName))) return;
+    const closingCashInput = window.prompt(t('shiftForceCloseCashPrompt'), '');
+    if (closingCashInput === null) return;
+    const normalizedCash = closingCashInput.trim();
+    const actualClosingCash = normalizedCash === '' ? null : Number(normalizedCash);
+    if (actualClosingCash !== null && (!Number.isFinite(actualClosingCash) || actualClosingCash < 0)) {
+      toast.error(t('shiftForceCloseCashInvalid'));
+      return;
+    }
+    const notes = window.prompt(t('shiftForceCloseNotePrompt'), '')?.trim() || null;
+    setForcingShiftId(shift.id);
+    const { error } = await supabase.rpc('force_close_cashier_shift', {
+      p_shift_id: shift.id,
+      p_actual_closing_cash: actualClosingCash,
+      p_notes: notes,
+    });
+    setForcingShiftId(null);
+    if (error) {
+      console.error('Could not force close shift:', error);
+      toast.error(t('shiftForceCloseError'));
+      return;
+    }
+    toast.success(t('shiftForceClosed'));
+    window.dispatchEvent(new Event('different-store-shift-updated'));
+    await load();
+  }
   async function assignCashier(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const normalizedEmail = email.trim();
@@ -190,6 +239,7 @@ export function ShiftManagementPage() {
       toast.error(t('staffLastOwnerBlocked'));
       return;
     }
+    if (patch.is_active === false && await cashierHasOpenShift(account)) return;
     if (patch.role) {
       if (!account.email) { toast.error(t('shiftLoadError')); return; }
       const { error } = await supabase.rpc('assign_staff_role', { p_email: account.email, p_role: patch.role, p_display_name: account.display_name });
@@ -205,6 +255,8 @@ export function ShiftManagementPage() {
     if (account.user_id === currentUserId) { toast.error(t('staffSelfChangeBlocked')); return; }
     if (account.role === 'owner' && account.is_active && activeOwnerCount <= 1) { toast.error(t('staffLastOwnerBlocked')); return; }
     if (!window.confirm(t('staffDeleteConfirm'))) return;
+
+    if (await cashierHasOpenShift(account)) return;
 
     setDeletingStaffId(account.user_id);
     const [{ count: shiftCount, error: shiftError }, { count: orderCount, error: orderError }] = await Promise.all([
@@ -268,7 +320,7 @@ export function ShiftManagementPage() {
       <div className="border-b border-stone-200 p-4"><h2 className="text-lg font-bold text-stone-900">{t('shiftAccountability')}</h2></div>
       <div className="overflow-x-auto"><table className="w-full min-w-[520px] text-start text-sm"><thead className="bg-stone-50 text-xs text-stone-500"><tr>{[t('staffName'), t('shiftTotalLate'), t('shiftTotalOvertime')].map((label) => <th key={label} className="px-4 py-3 text-start">{label}</th>)}</tr></thead><tbody className="divide-y divide-stone-100">{accountability.map((row) => <tr key={row.cashier_id}><td className="px-4 py-3 font-semibold text-stone-800">{row.cashier_name}</td><td className="px-4 py-3 font-bold tabular-nums text-amber-800">{formatDurationMinutes(Number(row.total_late_minutes), lang)}</td><td className="px-4 py-3 font-bold tabular-nums text-emerald-800">{formatDurationMinutes(Number(row.total_overtime_minutes), lang)}</td></tr>)}</tbody></table>{accountability.length === 0 && <p className="p-5 text-sm text-stone-500">{t('shiftNoAccountability')}</p>}</div>
     </section>
-    <section className="overflow-hidden rounded-lg border border-stone-200 bg-white"><div className="border-b border-stone-200 p-4"><h2 className="text-lg font-bold text-stone-900">{t('shiftAttendance')}</h2></div><div className="overflow-x-auto"><table className="w-full min-w-[1180px] text-start text-sm"><thead className="bg-stone-50 text-xs text-stone-500"><tr>{[t('staffName'), t('shiftScheduledCheckIn'), t('shiftPunctuality'), t('shiftCheckOutTime'), t('shiftOpeningCash'), t('shiftExpectedCash'), t('shiftClosingCash'), t('shiftVariance')].map((label) => <th key={label} className="px-4 py-3 text-start">{label}</th>)}</tr></thead><tbody className="divide-y divide-stone-100">{shifts.map((shift) => {
+    <section className="overflow-hidden rounded-lg border border-stone-200 bg-white"><div className="border-b border-stone-200 p-4"><h2 className="text-lg font-bold text-stone-900">{t('shiftAttendance')}</h2></div><div className="overflow-x-auto"><table className="w-full min-w-[1280px] text-start text-sm"><thead className="bg-stone-50 text-xs text-stone-500"><tr>{[t('staffName'), t('shiftScheduledCheckIn'), t('shiftPunctuality'), t('shiftCheckOutTime'), t('shiftOpeningCash'), t('shiftExpectedCash'), t('shiftClosingCash'), t('shiftVariance'), t('shiftActions')].map((label) => <th key={label} className="px-4 py-3 text-start">{label}</th>)}</tr></thead><tbody className="divide-y divide-stone-100">{shifts.map((shift) => {
         const punctuality = punctualityBadge(shift);
         const checkout = checkoutBadge(shift);
         const formatDateTime = (value: string) => new Intl.DateTimeFormat(lang, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value));
@@ -281,6 +333,7 @@ export function ShiftManagementPage() {
           <td className="px-4 py-3 tabular-nums">{shift.expected_cash_egp == null ? '—' : formatCurrency(Number(shift.expected_cash_egp))}</td>
           <td className="px-4 py-3 tabular-nums">{shift.actual_closing_cash_egp == null ? '—' : formatCurrency(Number(shift.actual_closing_cash_egp))}</td>
           <td className="px-4 py-3 tabular-nums">{shift.cash_variance_egp == null ? '—' : formatCurrency(Number(shift.cash_variance_egp))}</td>
+          <td className="px-4 py-3">{role === 'owner' && shift.status === 'open' && <button type="button" disabled={forcingShiftId === shift.id} onClick={() => void forceCloseShift(shift)} className="min-h-10 rounded-md border border-amber-700/40 bg-amber-50 px-3 text-xs font-bold text-amber-950 disabled:opacity-50">{forcingShiftId === shift.id ? t('saving') : t('shiftForceClose')}</button>}</td>
         </tr>;
       })}</tbody></table>{shifts.length === 0 && <p className="p-5 text-sm text-stone-500">{t('shiftNoRecords')}</p>}</div></section>
   </div>;

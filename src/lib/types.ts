@@ -65,6 +65,7 @@ export interface Database {
       stock_logs: { Row: StockLog; Insert: Omit<StockLog, 'id' | 'created_at'> & Partial<Pick<StockLog, 'id' | 'created_at'>>; Update: Partial<StockLog>; Relationships: [] };
       product_returns: { Row: ProductReturn; Insert: Omit<ProductReturn, 'id' | 'created_at'> & Partial<Pick<ProductReturn, 'id' | 'created_at'>>; Update: Partial<ProductReturn>; Relationships: [] };
       expenses: { Row: Expense; Insert: Omit<Expense, 'id' | 'created_at' | 'created_by'> & Partial<Pick<Expense, 'id' | 'created_at' | 'created_by'>>; Update: Partial<Expense>; Relationships: [] };
+      held_orders: { Row: { id: string; items: Json; customer_name: string | null; note: string | null; subtotal: number; created_by: string | null; created_by_name: string; shift_id: string | null; created_at: string; customer_phone: string | null; payment_method: 'cash' | 'instapay'; discount_mode: 'amount' | 'final' | null; discount_input: string | null }; Insert: { id?: string; items: Json; customer_name?: string | null; note?: string | null; subtotal: number; created_by?: string | null; created_by_name: string; shift_id?: string | null; created_at?: string; customer_phone?: string | null; payment_method?: 'cash' | 'instapay'; discount_mode?: 'amount' | 'final' | null; discount_input?: string | null }; Update: Partial<Database['public']['Tables']['held_orders']['Row']>; Relationships: [] };
     };
     Views: Record<string, never>;
     Functions: {
@@ -80,6 +81,8 @@ export interface Database {
       get_shift_accountability_summary: { Args: Record<string, never>; Returns: { cashier_id: string; cashier_name: string; total_late_minutes: number; total_overtime_minutes: number }[] };
       get_current_shift_summary: { Args: Record<string, never>; Returns: Json };
       get_pos_receipt: { Args: { p_order_id: string }; Returns: { order_number: number; created_at: string } };
+      get_open_shift_status: { Args: Record<string, never>; Returns: Json };
+      force_close_cashier_shift: { Args: { p_shift_id: string; p_actual_closing_cash?: number | null; p_notes?: string | null }; Returns: Database['public']['Tables']['shifts']['Row'] };
       delete_product_permanently: { Args: { p_product_id: string }; Returns: undefined };
       create_order_atomic: { Args: { order_payload: Json; items_array: Json }; Returns: string };
       get_public_order_number: { Args: { p_order_id: string }; Returns: Json };
