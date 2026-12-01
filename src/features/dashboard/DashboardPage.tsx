@@ -27,8 +27,10 @@ export function DashboardPage() {
   async function handleAuditExport() {
     setExportingAudit(true);
     try {
-      await exportFullAudit(lang);
-      toast.success(t('auditExportSuccess'));
+      const warningCount = await exportFullAudit(lang);
+      toast.success(warningCount > 0
+        ? t('auditExportPartialSuccess').replace('{count}', new Intl.NumberFormat(lang).format(warningCount))
+        : t('auditExportSuccess'));
     } catch (error) {
       console.error('Full audit export failed:', error);
       toast.error(t('auditExportError'));

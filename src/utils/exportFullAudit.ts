@@ -3,16 +3,25 @@ import { supabase } from '../lib/supabase';
 type Row = Record<string, unknown>;
 type PageResult<T> = { data: T[] | null; error: { message: string } | null };
 type Lang = 'ar' | 'en';
+type ExportWarning = { section: string; message: string };
 
-async function fetchAll<T>(loadPage: (from: number, to: number) => PromiseLike<PageResult<T>>): Promise<T[]> {
+async function fetchAll<T>(section: string, loadPage: (from: number, to: number) => PromiseLike<PageResult<T>>, warnings: ExportWarning[], onSuccess: () => void): Promise<T[]> {
   const pageSize = 1000;
   const rows: T[] = [];
   for (let from = 0; ; from += pageSize) {
-    const { data, error } = await loadPage(from, from + pageSize - 1);
-    if (error) throw error;
-    const page = data ?? [];
-    rows.push(...page);
-    if (page.length < pageSize) return rows;
+    try {
+      const { data, error } = await loadPage(from, from + pageSize - 1);
+      if (error) throw error;
+      onSuccess();
+      const page = data ?? [];
+      rows.push(...page);
+      if (page.length < pageSize) return rows;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[audit export] Could not fetch ${section}, starting at row ${from}:`, error);
+      warnings.push({ section, message });
+      return rows;
+    }
   }
 }
 
@@ -32,27 +41,39 @@ const dayKey = (input: unknown): string => {
 const isCancelled = (order: Row) => order.status === 'cancelled';
 const sumBy = (rows: Row[], predicate: (row: Row) => boolean, key: string) => rows.reduce((sum, row) => sum + (predicate(row) ? number(row, key) : 0), 0);
 
-export async function exportFullAudit(lang: Lang): Promise<void> {
-  const [products, variants, orders, orderItems, returns, stockLogs, zones, shifts, templates, expenses, heldOrders, staffAccounts] = await Promise.all([
-    fetchAll((from, to) => supabase.from('products').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('product_variants').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('orders').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('order_items').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('product_returns').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('stock_logs').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('shipping_zones').select('*').order('name').range(from, to)),
-    fetchAll((from, to) => supabase.from('shifts').select('*').order('opened_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('shift_templates').select('*').order('start_time').range(from, to)),
-    fetchAll((from, to) => supabase.from('expenses').select('*').order('expense_date').range(from, to)),
-    fetchAll((from, to) => supabase.from('held_orders').select('*').order('created_at').range(from, to)),
-    fetchAll((from, to) => supabase.from('staff_accounts').select('user_id,display_name,email,role').order('created_at').range(from, to)),
-  ]) as [Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[]];
+export async function exportFullAudit(lang: Lang): Promise<number> {
+  const warnings: ExportWarning[] = [];
+  let successfulSections = 0;
+  const loadSection = <T,>(section: string, query: (from: number, to: number) => PromiseLike<PageResult<T>>) =>
+    fetchAll(section, query, warnings, () => { successfulSections += 1; });
+  const [products, variants, orders, orderItems, returns, stockLogs, zones, shifts, templates, expenses, heldOrders, staffAccounts, variantCosts] = await Promise.all([
+    loadSection('products', (from, to) => supabase.from('products').select('*').order('created_at').range(from, to)),
+    // Cost price has column-level restrictions; fetch only catalog-safe columns here.
+    loadSection('product_variants', (from, to) => supabase.from('product_variants').select('id,product_id,sku,color,size,image_url,unit_sell_price,stock_qty,is_active,created_at,updated_at').order('created_at').range(from, to)),
+    loadSection('orders', (from, to) => supabase.from('orders').select('*').order('created_at').range(from, to)),
+    loadSection('order_items', (from, to) => supabase.from('order_items').select('*').order('created_at').range(from, to)),
+    loadSection('product_returns', (from, to) => supabase.from('product_returns').select('*').order('created_at').range(from, to)),
+    loadSection('stock_logs', (from, to) => supabase.from('stock_logs').select('*').order('created_at').range(from, to)),
+    loadSection('shipping_zones', (from, to) => supabase.from('shipping_zones').select('*').order('name').range(from, to)),
+    loadSection('shifts', (from, to) => supabase.from('shifts').select('*').order('opened_at').range(from, to)),
+    loadSection('shift_templates', (from, to) => supabase.from('shift_templates').select('*').order('start_time').range(from, to)),
+    loadSection('expenses', (from, to) => supabase.from('expenses').select('*').order('expense_date').range(from, to)),
+    loadSection('held_orders', (from, to) => supabase.from('held_orders').select('*').order('created_at').range(from, to)),
+    loadSection('staff_accounts', (from, to) => supabase.from('staff_accounts').select('user_id,display_name,email,role').order('created_at').range(from, to)),
+    loadSection('get_owner_variant_costs RPC', async () => {
+      const { data, error } = await supabase.rpc('get_owner_variant_costs');
+      return { data: data as unknown as Row[] | null, error };
+    }),
+  ]) as [Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[]];
+  if (successfulSections === 0) throw new Error('No audit data sections could be queried.');
+  const costByVariantId = new Map(variantCosts.map((row) => [String(row.variant_id), number(row, 'unit_cost_price')]));
+  const variantsWithCost: Row[] = variants.map((variant: Row): Row => ({ ...variant, unit_cost_price: costByVariantId.get(String(variant.id)) ?? null }));
 
   const XLSX = await import('xlsx');
   const wb = XLSX.utils.book_new();
   wb.Workbook = { ...(wb.Workbook ?? {}), Views: [{ RTL: lang === 'ar' }] };
   const labels = lang === 'ar' ? {
-    sheets: ['الملخص التنفيذي', 'المخزون الكامل', 'الخلصان', 'اللي قرب يخلص', 'الطلبات والمبيعات', 'تفاصيل الأصناف', 'اليومية', 'آخر أسبوع', 'الشهر الحالي', 'الشيفتات والحضور', 'ملخص الالتزام', 'المصاريف والنثريات', 'الفواتير المعلقة', 'المرتجعات', 'حركة المخزون', 'مناطق الشحن', 'الموظفون', 'قوالب الشيفتات'],
+    sheets: ['الملخص التنفيذي', 'المخزون الكامل', 'الخلصان', 'اللي قرب يخلص', 'الطلبات والمبيعات', 'تفاصيل الأصناف', 'اليومية', 'آخر أسبوع', 'الشهر الحالي', 'الشيفتات والحضور', 'ملخص الالتزام', 'المصاريف والنثريات', 'الفواتير المعلقة', 'المرتجعات', 'حركة المخزون', 'مناطق الشحن', 'الموظفون', 'قوالب الشيفتات', 'ملاحظات التصدير'],
     summary: ['الفترة', 'إجمالي المبيعات', 'استردادات', 'صافي الإيراد', 'مبيعات نقدية صافية', 'عدد الطلبات', 'المصاريف التشغيلية', 'النثريات والتوالف', 'صافي الفرق بعد المصروفات', 'عدد أصناف الخلصان', 'عدد أصناف قرب النفاد', 'قيمة المخزون بالتكلفة'],
     inventory: ['المنتج', 'الفئة', 'العلامة التجارية', 'SKU', 'اللون', 'المقاس', 'الكمية الحالية', 'حد التنبيه', 'الحالة', 'سعر التكلفة', 'سعر البيع', 'قيمة المخزون بالتكلفة', 'المنتج نشط', 'الصنف نشط'],
     status: ['نفد / خلصان', 'قارب على النفاذ', 'متوفر'],
@@ -67,9 +88,9 @@ export async function exportFullAudit(lang: Lang): Promise<void> {
     stockLogs: ['المنتج', 'SKU', 'رقم الطلب', 'كمية التغيير', 'السبب', 'الملاحظة', 'سجله الموظف', 'التاريخ'],
     zones: ['المنطقة', 'رسوم الشحن', 'رسوم COD', 'نشطة'], staff: ['الموظف', 'البريد الإلكتروني', 'الدور'], templates: ['اسم الشيفت', 'البداية', 'النهاية', 'فترة السماح بالدقائق', 'نشط'],
     salesSummary: ['إجمالي المبيعات', 'عدد الطلبات', 'صافي الإيراد', 'مبيعات نقدية صافية', 'الاستردادات', 'المصاريف', 'النثريات', 'صافي الفرق'],
-    returnLabel: 'استرداد', cash: 'نقدي', empty: 'لا توجد بيانات', operational: 'تشغيلي', petty: 'نثريات / توالف', yes: 'نعم', no: 'لا',
+    returnLabel: 'استرداد', cash: 'نقدي', empty: 'لا توجد بيانات', operational: 'تشغيلي', petty: 'نثريات / توالف', yes: 'نعم', no: 'لا', notes: ['القسم', 'الملاحظة'],
   } : {
-    sheets: ['Executive Summary', 'Full Inventory', 'Out of Stock', 'Low Stock', 'Orders & Sales', 'Order Items', 'Daily Sales', 'Last 7 Days', 'Current Month', 'Shifts & Attendance', 'Attendance Summary', 'Expenses & Petty Cash', 'Held Invoices', 'Returns', 'Stock Movements', 'Shipping Zones', 'Staff', 'Shift Templates'],
+    sheets: ['Executive Summary', 'Full Inventory', 'Out of Stock', 'Low Stock', 'Orders & Sales', 'Order Items', 'Daily Sales', 'Last 7 Days', 'Current Month', 'Shifts & Attendance', 'Attendance Summary', 'Expenses & Petty Cash', 'Held Invoices', 'Returns', 'Stock Movements', 'Shipping Zones', 'Staff', 'Shift Templates', 'Export Notes'],
     summary: ['Period', 'Gross sales', 'Refunds', 'Net revenue', 'Net cash sales', 'Orders count', 'Operational expenses', 'Petty cash & damages', 'Net after expenses', 'Out-of-stock variants', 'Low-stock variants', 'Inventory cost value'],
     inventory: ['Product', 'Category', 'Brand', 'SKU', 'Color', 'Size', 'Current stock', 'Alert threshold', 'Status', 'Unit cost', 'Unit sell price', 'Stock cost value', 'Product active', 'Variant active'],
     status: ['Out of stock', 'Low stock', 'Available'],
@@ -84,7 +105,7 @@ export async function exportFullAudit(lang: Lang): Promise<void> {
     stockLogs: ['Product', 'SKU', 'Order number', 'Quantity delta', 'Reason', 'Note', 'Recorded by', 'Created at'],
     zones: ['Zone', 'Shipping fee', 'COD fee', 'Active'], staff: ['Staff member', 'Email', 'Role'], templates: ['Shift template', 'Start time', 'End time', 'Grace minutes', 'Active'],
     salesSummary: ['Gross sales', 'Orders count', 'Net revenue', 'Net cash sales', 'Refunds', 'Expenses', 'Petty cash', 'Net difference'],
-    returnLabel: 'Refund', cash: 'Cash', empty: 'No data', operational: 'Operational', petty: 'Petty / damages', yes: 'Yes', no: 'No',
+    returnLabel: 'Refund', cash: 'Cash', empty: 'No data', operational: 'Operational', petty: 'Petty / damages', yes: 'Yes', no: 'No', notes: ['Section', 'Note'],
   };
   const addSheet = (name: string, headers: string[], rows: unknown[][]) => {
     const ws = XLSX.utils.aoa_to_sheet([headers, ...(rows.length ? rows : [[labels.empty]])]);
@@ -97,11 +118,12 @@ export async function exportFullAudit(lang: Lang): Promise<void> {
   const productById = new Map(products.map((product) => [String(product.id), product]));
   const templateById = new Map(templates.map((template) => [String(template.id), template]));
   const threshold = 3;
-  const inventoryRows: unknown[][] = variants.map((variant) => {
+  const inventoryRows: unknown[][] = variantsWithCost.map((variant) => {
     const product = productById.get(String(variant.product_id)) ?? {};
     const stock = number(variant, 'stock_qty');
     const status = stock === 0 ? labels.status[0] : stock <= threshold ? labels.status[1] : labels.status[2];
-    return [text(value(product, 'name')), text(value(product, 'category')), text(value(product, 'brand')), text(value(variant, 'sku')), text(value(variant, 'color')), text(value(variant, 'size')), stock, threshold, status, number(variant, 'unit_cost_price'), number(variant, 'unit_sell_price'), stock * number(variant, 'unit_cost_price'), value(product, 'is_active') ? labels.yes : labels.no, value(variant, 'is_active') ? labels.yes : labels.no];
+    const cost = value(variant, 'unit_cost_price');
+    return [text(value(product, 'name')), text(value(product, 'category')), text(value(product, 'brand')), text(value(variant, 'sku')), text(value(variant, 'color')), text(value(variant, 'size')), stock, threshold, status, cost == null ? '—' : number(variant, 'unit_cost_price'), number(variant, 'unit_sell_price'), cost == null ? '—' : stock * number(variant, 'unit_cost_price'), value(product, 'is_active') ? labels.yes : labels.no, value(variant, 'is_active') ? labels.yes : labels.no];
   });
   const outRows = inventoryRows.filter((row) => row[6] === 0);
   const lowRows = inventoryRows.filter((row) => Number(row[6]) > 0 && Number(row[6]) <= threshold);
@@ -215,7 +237,14 @@ export async function exportFullAudit(lang: Lang): Promise<void> {
   addSheet(labels.sheets[15], labels.zones, zones.map((zone) => [text(value(zone, 'name')), number(zone, 'fee_egp'), number(zone, 'cod_fee_egp'), value(zone, 'is_active') ? labels.yes : labels.no]));
   addSheet(labels.sheets[16], labels.staff, staffAccounts.map((staff) => [text(value(staff, 'display_name') ?? value(staff, 'email')), text(value(staff, 'email')), text(value(staff, 'role'))]));
   addSheet(labels.sheets[17], labels.templates, templates.map((template) => [text(lang === 'ar' ? value(template, 'name_ar') : value(template, 'name_en')), text(value(template, 'start_time')), text(value(template, 'end_time')), number(template, 'grace_minutes'), value(template, 'is_active') ? labels.yes : labels.no]));
+  const sectionNames: Record<string, string> = lang === 'ar' ? {
+    products: 'المنتجات', product_variants: 'الأصناف والمخزون', orders: 'الطلبات', order_items: 'تفاصيل الطلبات', product_returns: 'المرتجعات', stock_logs: 'حركة المخزون', shipping_zones: 'مناطق الشحن', shifts: 'الشيفتات', shift_templates: 'قوالب الشيفتات', expenses: 'المصاريف والنثريات', held_orders: 'الفواتير المعلقة', staff_accounts: 'حسابات الموظفين', 'get_owner_variant_costs RPC': 'تكلفة الأصناف',
+  } : {
+    products: 'Products', product_variants: 'Product variants', orders: 'Orders', order_items: 'Order items', product_returns: 'Returns', stock_logs: 'Stock movements', shipping_zones: 'Shipping zones', shifts: 'Shifts', shift_templates: 'Shift templates', expenses: 'Expenses', held_orders: 'Held invoices', staff_accounts: 'Staff accounts', 'get_owner_variant_costs RPC': 'Variant cost prices',
+  };
+  addSheet(labels.sheets[18], labels.notes, warnings.map((warning) => [sectionNames[warning.section] ?? warning.section, warning.message]));
   XLSX.writeFile(wb, `different-store-full-audit-${dayKey(now)}.xlsx`, { compression: true });
+  return warnings.length;
 }
 
 function duration(minutes: number, lang: Lang): string {
