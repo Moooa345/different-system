@@ -44,9 +44,9 @@ export function AdminLayout() {
   }
 
   const sidebarWidth = collapsed ? 'lg:w-20' : 'lg:w-72';
-  return <div dir={dir} className="flex min-h-screen w-full bg-stone-50">
+  return <div dir={dir} className="flex min-h-screen w-full min-w-0 overflow-x-clip bg-stone-50">
     {sidebarOpen && <button className="fixed inset-0 z-40 bg-stone-950/40 lg:hidden" onClick={() => setSidebarOpen(false)} aria-label={t('closeMenu')} />}
-    <aside className={`fixed inset-y-0 start-0 z-50 flex h-screen w-72 shrink-0 flex-col border-e border-stone-200 bg-white transition-all duration-200 ${sidebarOpen ? 'translate-x-0' : 'rtl:translate-x-full ltr:-translate-x-full'} lg:sticky lg:top-0 lg:!translate-x-0 ${sidebarWidth}`}>
+    <aside className={`fixed inset-y-0 start-0 z-50 flex h-screen w-[min(18rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] shrink-0 flex-col border-e border-stone-200 bg-white transition-all duration-200 ${sidebarOpen ? 'translate-x-0' : 'rtl:translate-x-full ltr:-translate-x-full'} lg:sticky lg:top-0 lg:!translate-x-0 lg:max-w-none ${sidebarWidth}`}>
       <div className={`flex h-20 shrink-0 items-center border-b border-stone-200 px-4 ${collapsed ? 'lg:justify-center' : 'justify-start'}`}>
         {(!collapsed || sidebarOpen) && <a href="/admin/dashboard" aria-label={t('brand')}><BrandLogo size="sm" /></a>}
         {collapsed && !sidebarOpen && <a href="/admin/dashboard" aria-label={t('brand')}><BrandLogo size="sm" showWordmark={false} /></a>}
@@ -67,7 +67,7 @@ export function AdminLayout() {
         <span className="text-sm font-semibold text-stone-700 lg:hidden">{t('brand')}</span>
         <div className="ms-auto flex items-center gap-2"><span className="size-2 rounded-full bg-emerald-500" /><span className="text-sm text-stone-600">{t('online')}</span></div>
       </header>
-      <main className="w-full min-w-0 flex-1 p-4 sm:p-8"><Outlet /></main>
+      <main className="w-full min-w-0 flex-1 overflow-x-clip p-3 sm:p-8"><Outlet /></main>
     </div>
   </div>;
 }
