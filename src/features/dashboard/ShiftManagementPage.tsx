@@ -9,7 +9,7 @@ import { useAuthStore } from '../../store/authStore';
 import { useStaffStore } from '../../store/staffStore';
 
 type Template = { id: string; name_ar: string; name_en: string; start_time: string; end_time: string; grace_minutes: number; is_active: boolean };
-type Shift = { id: string; cashier_name: string | null; cashier_id: string; scheduled_start_at: string; scheduled_end_at: string | null; opened_at: string; closed_at: string | null; status: string; punctuality_status: 'early' | 'on_time' | 'late'; punctuality_diff_minutes: number; checkout_status: 'overtime' | 'on_time' | 'early_leave' | null; checkout_diff_minutes: number | null; opening_cash_egp: number; expected_cash_egp: number | null; actual_closing_cash_egp: number | null; cash_variance_egp: number | null };
+type Shift = { id: string; cashier_name: string | null; cashier_id: string; scheduled_start_at: string; scheduled_end_at: string | null; opened_at: string; closed_at: string | null; status: string; punctuality_status: 'early' | 'on_time' | 'late'; punctuality_diff_minutes: number; checkout_status: 'overtime' | 'on_time' | 'early_leave' | null; checkout_diff_minutes: number | null; opening_cash_egp: number; expected_cash_egp: number | null; actual_closing_cash_egp: number | null; cash_variance_egp: number | null; notes: string | null };
 type StaffAccount = { user_id: string; email: string | null; role: 'owner' | 'cashier'; display_name: string | null; is_active: boolean };
 type Accountability = { cashier_id: string; cashier_name: string; total_late_minutes: number; total_overtime_minutes: number };
 
@@ -61,7 +61,7 @@ export function ShiftManagementPage() {
     if (!templateDraft) return;
     const startTime = templateDraft.start_time.slice(0, 5);
     const endTime = templateDraft.end_time.slice(0, 5);
-    const shiftName = templateDraft.name_ar.trim() || templateDraft.name_en.trim() || `فترة ${startTime} - ${endTime}`;
+    const shiftName = templateDraft.name_ar.trim() || templateDraft.name_en.trim() || `شيفت ${startTime} - ${endTime}`;
     setBusy(true);
     const { error } = await supabase.from('shift_templates').update({ name_ar: shiftName, name_en: shiftName, start_time: templateDraft.start_time, end_time: templateDraft.end_time, grace_minutes: templateDraft.grace_minutes, is_active: templateDraft.is_active }).eq('id', templateDraft.id);
     setBusy(false);
@@ -76,7 +76,7 @@ export function ShiftManagementPage() {
     const form = new FormData(formElement);
     const startTime = String(form.get('start_time'));
     const endTime = String(form.get('end_time'));
-    const shiftName = String(form.get('name') ?? '').trim() || `فترة ${startTime} - ${endTime}`;
+    const shiftName = String(form.get('name') ?? '').trim() || `شيفت ${startTime} - ${endTime}`;
     setBusy(true);
     const { error } = await supabase.from('shift_templates').insert({ name_ar: shiftName, name_en: shiftName, start_time: startTime, end_time: endTime, grace_minutes: Number(form.get('grace_minutes')) || 5, is_active: true });
     setBusy(false);
@@ -168,7 +168,7 @@ export function ShiftManagementPage() {
     const { error } = await supabase.rpc('force_close_cashier_shift', {
       p_shift_id: shift.id,
       p_actual_closing_cash: actualClosingCash,
-      p_notes: notes,
+      p_notes: notes ? `[FORCE_CLOSED] ${notes}` : null,
     });
     setForcingShiftId(null);
     if (error) {
@@ -323,9 +323,13 @@ export function ShiftManagementPage() {
     <section className="overflow-hidden rounded-lg border border-stone-200 bg-white"><div className="border-b border-stone-200 p-4"><h2 className="text-lg font-bold text-stone-900">{t('shiftAttendance')}</h2></div><div className="max-w-full overflow-x-auto overscroll-x-contain [-webkit-overflow-scrolling:touch]"><table className="w-full min-w-[1280px] text-start text-sm"><thead className="bg-stone-50 text-xs text-stone-500"><tr>{[t('staffName'), t('shiftScheduledCheckIn'), t('shiftPunctuality'), t('shiftCheckOutTime'), t('shiftOpeningCash'), t('shiftExpectedCash'), t('shiftClosingCash'), t('shiftVariance'), t('shiftActions')].map((label) => <th key={label} className="px-4 py-3 text-start">{label}</th>)}</tr></thead><tbody className="divide-y divide-stone-100">{shifts.map((shift) => {
         const punctuality = punctualityBadge(shift);
         const checkout = checkoutBadge(shift);
+        const noteText = shift.notes?.startsWith('[FORCE_CLOSED] ')
+          ? shift.notes.slice('[FORCE_CLOSED] '.length)
+          : shift.notes === 'Force closed by owner' ? null : shift.notes;
+        const wasForceClosed = shift.notes === 'Force closed by owner' || Boolean(shift.notes?.startsWith('[FORCE_CLOSED] '));
         const formatDateTime = (value: string) => new Intl.DateTimeFormat(lang, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value));
         return <tr key={shift.id}>
-          <td className="px-4 py-3">{shift.cashier_name || shift.cashier_id}</td>
+          <td className="max-w-64 px-4 py-3"><p>{shift.cashier_name || shift.cashier_id}</p>{(shift.notes || wasForceClosed) && <div className="mt-2 max-w-64 space-y-1.5 whitespace-normal"><span className={`inline-flex rounded-full px-2 py-1 text-[11px] font-bold ${wasForceClosed ? 'bg-amber-100 text-amber-900' : 'bg-stone-100 text-stone-700'}`}>{wasForceClosed ? t('shiftForceClosedBadge') : t('shiftClosureNote')}</span>{noteText && <p className="break-words text-xs leading-5 text-stone-600">{noteText}</p>}</div>}</td>
           <td className="px-4 py-3 tabular-nums"><p className="text-xs text-stone-500">{t('shiftScheduledCheckIn')}: {formatDateTime(shift.scheduled_start_at)}</p><p className="mt-1">{t('shiftActualCheckIn')}: {formatDateTime(shift.opened_at)}</p></td>
           <td className="px-4 py-3"><span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${punctuality.tone}`}>{punctuality.label}</span></td>
           <td className="px-4 py-3 tabular-nums"><p>{shift.closed_at ? formatDateTime(shift.closed_at) : '—'}</p>{shift.scheduled_end_at && <p className="mt-1 text-xs text-stone-500">{t('shiftSchedule')}: {formatDateTime(shift.scheduled_end_at)}</p>}<span className={`mt-1 inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${checkout.tone}`}>{checkout.label}</span></td>

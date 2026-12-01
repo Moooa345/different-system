@@ -88,7 +88,7 @@ export function ShiftControls() {
     const { error } = await supabase.rpc('force_close_cashier_shift', {
       p_shift_id: blockingShift.shift_id,
       p_actual_closing_cash: actualClosingCash,
-      p_notes: notes,
+      p_notes: notes ? `[FORCE_CLOSED] ${notes}` : null,
     });
     setBusy(false);
     if (error) {
